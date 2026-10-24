@@ -1,7 +1,5 @@
 -- Focused agent session: which Claude Code or Codex chat is on screen right now.
--- Writes it to a state file any tool can read (FOCUSED_SESSION_FILE), and (DEBUG)
--- shows it as a persistent alert at the bottom of the screen. Toggle off from the
--- status menu.
+-- Writes it to a state file any tool can read (FOCUSED_SESSION_FILE).
 --
 -- State file: the last agent session that was in front, kept when focus moves to
 -- another app (so a picker that steals focus still knows it):
@@ -22,8 +20,6 @@ local ctx = nil
 local appWatcher = nil
 local storeWatcher = nil
 local chatgptFilter = nil
-local alertId = nil
-local shownText = nil
 local statePath = nil
 local last = nil -- { agent, session, title, focusedAt }
 local writtenKey = nil
@@ -100,10 +96,6 @@ local function codexThreadId(name)
   end
   db:close()
   return id
-end
-
-local function shortId(id)
-  return id and (" [" .. id:sub(1, 8) .. "]") or ""
 end
 
 -- Returns the focused session ({ agent, session, title }) or nil, plus the app name.
@@ -191,7 +183,7 @@ local function writeState(frontmost)
 end
 
 local function refresh()
-  local focus, appName = currentFocus()
+  local focus = currentFocus()
   if focus then
     local same = last and last.agent == focus.agent
       and (focus.session and focus.session == last.session or (not focus.session and focus.title == last.title))
@@ -209,20 +201,6 @@ local function refresh()
     writeState(frontmost)
   end
 
-  local text
-  if focus then
-    text = (focus.agent == "claude" and "Claude · " or "Codex · ") .. (focus.title or "(untitled)") .. shortId(focus.session)
-  else
-    text = "No agent session (" .. appName .. ")"
-  end
-  if text == shownText then
-    return
-  end
-  shownText = text
-  if alertId then
-    hs.alert.closeSpecific(alertId, 0)
-  end
-  alertId = hs.alert.show(text, ctx.constants.FOCUSED_SESSION_ALERT_STYLE, nil, true)
 end
 
 function M.init(context)

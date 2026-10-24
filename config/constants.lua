@@ -144,25 +144,12 @@ if localFile then
   end
 end
 
--- Focused agent session state file + debug alert (features/focusedSession.lua)
+-- Focused agent session state file (features/focusedSession.lua)
 constants.CLAUDE_SESSIONS_DIR = "~/Library/Application Support/Claude/claude-code-sessions"
 constants.CODEX_STATE_DB = "~/.codex/state_5.sqlite"
 constants.FOCUSED_SESSION_FILE = "~/.cache/focused-session.json" -- read by reply-options and other tools
 constants.FOCUSED_SESSION_SCAN_DAYS = 14 -- startup scan reads session files touched this recently
 constants.FOCUSED_SESSION_RECENT_MAX = 30 -- focus history kept in the state file
-constants.FOCUSED_SESSION_ALERT_STYLE = {
-  fillColor       = constants.COLOR_BG_DEFAULT,
-  textColor       = constants.COLOR_FG,
-  strokeColor     = constants.COLOR_BORDER_DEFAULT,
-  textFont        = ".AppleSystemUIFont",
-  textSize        = 13,
-  radius          = 10,
-  strokeWidth     = 1,
-  atScreenEdge    = 2, -- bottom
-  padding         = 8,
-  fadeInDuration  = 0,
-  fadeOutDuration = 0,
-}
 
 -- Reply ring (features/replyRing.lua): what a ring bubble copied
 constants.REPLY_RING_ALERT_SECONDS = 4
@@ -174,7 +161,7 @@ constants.REPLY_RING_ALERT_STYLE = {
   textSize        = 13,
   radius          = 10,
   strokeWidth     = 1,
-  atScreenEdge    = 0, -- center, clear of the focused-session alert
+  atScreenEdge    = 0, -- center
   padding         = 8,
   fadeInDuration  = 0,
   fadeOutDuration = 0,
