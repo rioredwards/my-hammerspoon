@@ -72,6 +72,10 @@ function HK_aiTextTransform()
   ctx.utils.openDeepLinkWithoutFocusingApp("raycast://extensions/rio_edwards/rio-raycast-toolbox/ai-text-transform")
 end
 
+function HK_extractClipboardSnippets()
+  ctx.utils.openDeepLinkWithoutFocusingApp("raycast://extensions/rio_edwards/rio-raycast-toolbox/extract-clipboard-snippets")
+end
+
 function HK_typeClipboard()
   local text = hs.pasteboard.getContents()
 
