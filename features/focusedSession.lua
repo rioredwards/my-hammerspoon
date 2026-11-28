@@ -19,6 +19,9 @@ local M = {}
 local ctx = nil
 local appWatcher = nil
 local storeWatcher = nil
+local claudeTask = nil
+local pendingPaths = {}
+local scanPending = true
 local chatgptFilter = nil
 local statePath = nil
 local last = nil -- { agent, session, title, focusedAt }
@@ -30,42 +33,6 @@ local claudeSessions = {}
 -- "agent|session" -> ISO focus time (UTC ISO strings sort by time). Codex has no
 -- focus store, so its entries only come from this history, kept across reloads.
 local recent = {}
-
-local function readSessionFile(path)
-  local ok, data = pcall(hs.json.read, path)
-  if not ok or type(data) ~= "table" then
-    claudeSessions[path] = nil
-    return
-  end
-  claudeSessions[path] = {
-    focusedAt = tonumber(data.lastFocusedAt) or 0,
-    title = data.title,
-    session = data.cliSessionId,
-  }
-end
-
-local function isSessionFile(path)
-  return path:match("/local_[^/]+%.json$") ~= nil
-end
-
--- Startup scan: only files touched recently, since focusing a session rewrites its file.
-local function scanRecent(root, maxAgeSeconds)
-  local cutoff = os.time() - maxAgeSeconds
-  local function walk(dir, depth)
-    for name in hs.fs.dir(dir) do
-      if name ~= "." and name ~= ".." then
-        local path = dir .. "/" .. name
-        local attrs = hs.fs.attributes(path)
-        if attrs and attrs.mode == "directory" and depth < 2 then
-          walk(path, depth + 1)
-        elseif attrs and attrs.mode == "file" and isSessionFile(path) and attrs.modification >= cutoff then
-          readSessionFile(path)
-        end
-      end
-    end
-  end
-  walk(root, 0)
-end
 
 local function mostRecentClaudeSession()
   local best = nil
@@ -182,8 +149,11 @@ local function writeState(frontmost)
   assert(os.rename(tmp, statePath))
 end
 
-local function refresh()
-  local focus = currentFocus()
+local function refresh(forceWrite)
+  local focus, appName = currentFocus()
+  if appName == "Claude" and not focus and (scanPending or claudeTask) then
+    return
+  end
   if focus then
     local same = last and last.agent == focus.agent
       and (focus.session and focus.session == last.session or (not focus.session and focus.title == last.title))
@@ -196,11 +166,77 @@ local function refresh()
   local frontmost = focus ~= nil
   local key = last and table.concat({ last.agent, tostring(last.session), tostring(last.title), tostring(frontmost) }, "|")
     or tostring(frontmost)
-  if key ~= writtenKey then
+  if key ~= writtenKey or forceWrite == true then
     writtenKey = key
     writeState(frontmost)
   end
 
+end
+
+-- Serialize worker runs and coalesce watcher events by path. A change observed
+-- during a run belongs to the next batch, even if the worker already read it.
+local function readClaudeSessions(root)
+  if claudeTask or (not scanPending and not next(pendingPaths)) then
+    return
+  end
+
+  local scan, batch = scanPending, pendingPaths
+  local paths = {}
+  for path in pairs(batch) do
+    paths[#paths + 1] = path
+  end
+  scanPending, pendingPaths = false, {}
+
+  local function failed(message)
+    claudeTask = nil
+    scanPending = scan
+    for path in pairs(batch) do
+      pendingPaths[path] = true
+    end
+    ctx.log.console.error("focusedSession: " .. message)
+  end
+
+  local args = { hs.configdir .. "/features/focusedSessionStore.py" }
+  if scan then
+    args[#args + 1] = root
+    args[#args + 1] = tostring(os.time() - ctx.constants.FOCUSED_SESSION_SCAN_DAYS * 86400)
+  end
+
+  claudeTask = hs.task.new("/usr/bin/python3", function(code, stdout, stderr)
+    if code ~= 0 then
+      failed("Claude session reader exited " .. code .. ": " .. stderr)
+      return
+    end
+
+    local ok, sessions = pcall(hs.json.decode, stdout)
+    if not ok or type(sessions) ~= "table" then
+      failed("Claude session reader returned invalid JSON")
+      return
+    end
+
+    claudeTask = nil
+    local changed = false
+    for path in pairs(batch) do
+      if not pendingPaths[path] and not sessions[path] and claudeSessions[path] then
+        claudeSessions[path] = nil
+        changed = true
+      end
+    end
+    for path, session in pairs(sessions) do
+      local previous = claudeSessions[path]
+      if not pendingPaths[path] and (not previous or previous.focusedAt ~= session.focusedAt
+        or previous.session ~= session.session or previous.title ~= session.title) then
+        claudeSessions[path] = session
+        changed = true
+      end
+    end
+    readClaudeSessions(root)
+    refresh(changed)
+  end, args)
+
+  if not claudeTask or not claudeTask:setInput(hs.json.encode(paths) .. "\n"):start() then
+    failed("could not start the Claude session reader")
+  end
 end
 
 function M.init(context)
@@ -215,16 +251,15 @@ function M.init(context)
   statePath = ctx.constants.FOCUSED_SESSION_FILE:gsub("^~", os.getenv("HOME"))
   hs.fs.mkdir(statePath:match("^(.*)/[^/]+$"))
 
-  scanRecent(root, ctx.constants.FOCUSED_SESSION_SCAN_DAYS * 86400)
   loadRecent()
 
   storeWatcher = hs.pathwatcher.new(root, function(paths)
     for _, path in ipairs(paths) do
-      if isSessionFile(path) then
-        readSessionFile(path)
+      if path:match("/local_[^/]+%.json$") then
+        pendingPaths[path] = true
       end
     end
-    refresh()
+    readClaudeSessions(root)
   end):start()
 
   appWatcher = hs.application.watcher.new(function(_, event)
@@ -239,6 +274,7 @@ function M.init(context)
     hs.window.filter.windowFocused,
   }, refresh)
 
+  readClaudeSessions(root)
   refresh()
   return result.ok()
 end
