@@ -196,10 +196,14 @@ local function readClaudeSessions(root)
     ctx.log.console.error("focusedSession: " .. message)
   end
 
-  local args = { hs.configdir .. "/features/focusedSessionStore.py" }
+  local args = {
+    hs.configdir .. "/features/focusedSessionStore.py",
+    statePath .. ".claude-index",
+    root,
+    tostring(os.time() - ctx.constants.FOCUSED_SESSION_SCAN_DAYS * 86400),
+  }
   if scan then
-    args[#args + 1] = root
-    args[#args + 1] = tostring(os.time() - ctx.constants.FOCUSED_SESSION_SCAN_DAYS * 86400)
+    args[#args + 1] = "--scan"
   end
 
   claudeTask = hs.task.new("/usr/bin/python3", function(code, stdout, stderr)
@@ -208,21 +212,30 @@ local function readClaudeSessions(root)
       return
     end
 
-    local ok, sessions = pcall(hs.json.decode, stdout)
-    if not ok or type(sessions) ~= "table" then
+    local ok, data = pcall(hs.json.decode, stdout)
+    if not ok or type(data) ~= "table" or type(data.sessions) ~= "table"
+      or type(data.removed) ~= "table" or type(data.scanned) ~= "boolean" then
       failed("Claude session reader returned invalid JSON")
       return
     end
 
     claudeTask = nil
     local changed = false
-    for path in pairs(batch) do
-      if not pendingPaths[path] and not sessions[path] and claudeSessions[path] then
+    local function remove(path)
+      if not pendingPaths[path] and claudeSessions[path] then
         claudeSessions[path] = nil
         changed = true
       end
     end
-    for path, session in pairs(sessions) do
+    for _, path in ipairs(data.removed) do
+      remove(path)
+    end
+    for path in pairs(data.scanned and claudeSessions or batch) do
+      if not data.sessions[path] then
+        remove(path)
+      end
+    end
+    for path, session in pairs(data.sessions) do
       local previous = claudeSessions[path]
       if not pendingPaths[path] and (not previous or previous.focusedAt ~= session.focusedAt
         or previous.session ~= session.session or previous.title ~= session.title) then
