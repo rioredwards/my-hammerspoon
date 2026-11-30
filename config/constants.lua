@@ -27,6 +27,8 @@ constants.HOTKEY_JSON_PATH = "~/.hammerspoon/config/hotkeys.hammerspoon.jsonc"
 -- entries with the same [modifierKeys, keySymbol] combo, or add new ones.
 constants.HOTKEY_JSON_LOCAL_PATH = "~/.hammerspoon/config/hotkeys.local.jsonc"
 
+constants.MACBOOK_DISPLAY_TOGGLE_SCRIPT = "~/scripts/macbook-display-toggle"
+
 -- Screenshot save directory (iCloud Drive). Leading ~ is expanded at use.
 constants.SCREENSHOT_DIR = "~/Library/Mobile Documents/com~apple~CloudDocs/screenshots"
 

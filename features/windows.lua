@@ -210,7 +210,7 @@ end
 
 function HK_nextDisplay()
   if ctx then
-    ctx.utils.openDeepLinkWithoutFocusingApp("raycast://extensions/raycast/window-management/next-display")
+    ctx.utils.openDeepLinkWithoutFocusingApp("raycast://extensions/raycast/window-management/move-to-next-display")
   end
 end
 
