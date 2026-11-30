@@ -13,11 +13,11 @@ local previewEnabled = false
 local DEFAULTS = {
   centerX = 0,
   centerY = 0,
-  edgeStart = 0.85,
+  edgeStart = 0.66,
   colors = {
-    { red = 0.42, green = 0.48, blue = 0.54, alpha = 0.0 },
-    { red = 0.48, green = 0.51, blue = 0.50, alpha = 0.05 },
-    { red = 0.55, green = 0.50, blue = 0.42, alpha = 0.22 },
+    { red = 0.00, green = 0.00, blue = 0.25, alpha = 0.00 },
+    { red = 0.00, green = 0.00, blue = 0.50, alpha = 0.18 },
+    { red = 0.24, green = 0.66, blue = 0.95, alpha = 0.15 },
   },
 }
 
@@ -132,12 +132,12 @@ local function configToLuaSnippet()
   local c = config.colors
   return string.format([[
 fillGradient = "radial",
-fillGradientCenter = { x = 0.00, y = 0.00 },
-edgeStart = 0.66,
+fillGradientCenter = { x = %.2f, y = %.2f },
+edgeStart = %.2f,
 fillGradientColors = {
-  { red = 0.00, green = 0.00, blue = 0.25, alpha = 0.00 },
-  { red = 0.00, green = 0.00, blue = 0.50, alpha = 0.18 },
-  { red = 0.24, green = 0.66, blue = 0.95, alpha = 0.15 },
+  { red = %.2f, green = %.2f, blue = %.2f, alpha = %.2f },
+  { red = %.2f, green = %.2f, blue = %.2f, alpha = %.2f },
+  { red = %.2f, green = %.2f, blue = %.2f, alpha = %.2f },
 },
 ]], config.centerX, config.centerY, config.edgeStart or DEFAULTS.edgeStart,
     c[1].red, c[1].green, c[1].blue, c[1].alpha,
