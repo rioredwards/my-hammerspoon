@@ -480,6 +480,14 @@ function G_automationCueHide()
   return true
 end
 
+-- Hotkey: end the screen pass (Claude session control, hooks/lib/screen-pass) and hide the overlay now.
+function HK_endScreenPass()
+  G_automationCueHide()
+  hs.task.new("/bin/sh", function(code)
+    hs.alert.show(code == 0 and "Screen pass ended" or "Screen pass end FAILED", 2)
+  end, { "-c", '"$HOME/scripts/hooks/lib/screen-pass" end' }):start()
+end
+
 function G_automationCueTune()
   openPanel()
   return true
