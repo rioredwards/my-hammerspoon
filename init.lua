@@ -88,7 +88,8 @@ local features = {
   { name = "macbookDisplay",                         path = "features.macbookDisplay" },
   { name = "clipboardFormatter",                      path = "features.clipboardFormatter" },
   { name = "focusedSession",                          path = "features.focusedSession" },
-  { name = "replyRing",                               path = "features.replyRing" },
+  -- 2026-12-10 parked with reply-options (back burner); uncomment to re-enable:
+  -- { name = "replyRing",                               path = "features.replyRing" },
   -- Hotkey system (must be last)
   { name = "hotkeyJsonLoader",                       path = "hotkeys.hotkeyJsonLoader" },
   { name = "hotkeys",                                path = "hotkeys.hotkeys" },
