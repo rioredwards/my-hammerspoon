@@ -3,8 +3,8 @@
 -- and recent production errors. Display only; ~/scripts/sa-uptime does alerting.
 --
 -- Each check ends as ok, warn, error (the app has a problem) or unknown
--- (can't check: we got no answer). The dot shows the worst one. Access reuses
--- the `gh` login and `keyfor`, so no secrets live in this file.
+-- (can't check: we couldn't find out). The dot shows the worst one. Access
+-- reuses the `gh` login and `keyfor`, so no secrets live in this file.
 
 local M = {}
 
@@ -17,6 +17,9 @@ local CONFIG = {
   -- Each health probe can wake the production database, which costs compute.
   uptimeSeconds = 900,
   commandTimeoutSeconds = 30,
+  probeTimeoutSeconds = 20,
+  -- Answers "Success" whenever this Mac is online.
+  onlineUrl = "https://captive.apple.com/hotspot-detect.html",
   gh = "/opt/homebrew/bin/gh",
   keyfor = os.getenv("HOME") .. "/scripts/keyfor",
   sentryKeyName = "SENTRY_AUTH_TOKEN",
@@ -104,10 +107,13 @@ local function log(msg)
   end
 end
 
+-- Request URLs make menu rows unreadably long.
+local function withoutUrls(text)
+  return (text:gsub(" %(https?://%S+%)", ""):gsub(" %- https?://[^%s%)]+", ""))
+end
+
 local function cantCheck(reason)
-  -- Request URLs make menu rows unreadably long.
-  reason = reason:gsub(" %(https?://%S+%)", ""):gsub(" %- https?://[^%s%)]+", "")
-  return { status = "unknown", detail = "can't check: " .. reason }
+  return { status = "unknown", detail = "can't check: " .. withoutUrls(reason) }
 end
 
 local function firstLine(text)
@@ -158,15 +164,39 @@ local function httpGet(url, headers, onResponse)
   end, "ignoreLocalCache")
 end
 
+-- httpGet that gives up after probeTimeoutSeconds, answering with status -1.
+local function probe(url, onResponse)
+  local finished = false
+  local timeout
+  local function finish(httpStatus, body)
+    if not finished then
+      finished = true
+      timeout:stop()
+      onResponse(httpStatus, body)
+    end
+  end
+  timeout = hs.timer.doAfter(CONFIG.probeTimeoutSeconds, function()
+    finish(-1, "timed out")
+  end)
+  httpGet(url, {}, finish)
+end
+
 -- ----------------------------------------------------------------------------
 -- Checks
 -- ----------------------------------------------------------------------------
 -- check(done) calls done({ status, detail, url? }) exactly once.
 
 local function checkUptime(done)
-  httpGet(CONFIG.productionUrl .. CONFIG.healthPath, {}, function(httpStatus, body)
+  probe(CONFIG.productionUrl .. CONFIG.healthPath, function(httpStatus, body)
     if httpStatus < 0 then
-      done(cantCheck("no response (" .. (firstLine(body) or httpStatus) .. ")"))
+      local reason = withoutUrls(firstLine(body) or tostring(httpStatus))
+      probe(CONFIG.onlineUrl, function(onlineStatus, onlineBody)
+        if onlineStatus == 200 and onlineBody:find("Success", 1, true) then
+          done({ status = "error", detail = "down (" .. reason .. ")" })
+        else
+          done(cantCheck("this Mac is offline"))
+        end
+      end)
       return
     end
     local data = decode(body)
@@ -319,7 +349,8 @@ end
 
 local function refreshFrequent()
   for _, def in ipairs(SERVICES) do
-    if def.key ~= "uptime" then
+    -- A website result that isn't ok is rechecked here so it clears quickly.
+    if def.key ~= "uptime" or state.uptime.status ~= "ok" then
       runCheck(def)
     end
   end
