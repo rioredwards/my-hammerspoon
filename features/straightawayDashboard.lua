@@ -1,46 +1,40 @@
 -- Straightaway Dashboard Feature
--- Menubar dashboard showing live status for the Straightaway app:
--- CI, Sentry (errors), Deploys, and Uptime.
+-- Menubar light for the Straightaway app: website, last release, tests on main,
+-- and recent production errors. Display only; ~/scripts/sa-uptime does alerting.
 --
--- Modeled on features/statusDashboard.lua for menubar syntax/conventions.
---
--- Each service is a "probe": an async HTTP request whose response is parsed
--- into a { status, detail, url } result. The menubar icon reflects the worst
--- status across all probes. Tokens are read from the macOS Keychain so no
--- secrets live in this tracked file.
+-- Each check ends as ok, warn, error (the app has a problem) or unknown
+-- (can't check: we got no answer). The dot shows the worst one. Access reuses
+-- the `gh` login and `keyfor`, so no secrets live in this file.
 
 local M = {}
 
 -- ----------------------------------------------------------------------------
 -- Config
 -- ----------------------------------------------------------------------------
--- Endpoints/parsers are wired per service below. Replace the TODO placeholders
--- with the real endpoints once known. Auth tokens come from Keychain (see
--- keychainSecret) so nothing sensitive is committed.
 
-local REFRESH_SECONDS = 120 -- how often to re-poll all services
-local HTTP_TIMEOUT = 15 -- per-request budget hint (hs.http has no hard timeout arg)
-
--- Keychain service names to store tokens under (add via:
---   security add-generic-password -a "$USER" -s straightaway-github -w <token>
--- ). Read back with keychainSecret("straightaway-github").
-local KEYCHAIN = {
-  github = "straightaway-github",
-  sentry = "straightaway-sentry",
-  deploy = "straightaway-deploy",
-}
-
-local TARGETS = {
-  githubRepo = "straightaway-cocktails/straight_away_app", -- GitHub Actions CI
+local CONFIG = {
+  refreshSeconds = 120,
+  -- Each health probe can wake the production database, which costs compute.
+  uptimeSeconds = 900,
+  commandTimeoutSeconds = 30,
+  gh = "/opt/homebrew/bin/gh",
+  keyfor = os.getenv("HOME") .. "/scripts/keyfor",
+  sentryKeyName = "SENTRY_AUTH_TOKEN",
+  repoOwner = "straightaway-cocktails",
+  repoName = "straightaway-next",
+  -- main is what production runs.
+  ciWorkflow = "ci.yml",
+  ciBranch = "main",
+  productionUrl = "https://straightaway-next.vercel.app",
+  healthPath = "/api/health",
   sentryOrg = "straightaway-yr",
-  sentryProject = "python-flask",
-  productionUrl = "https://straightawayapp-production.up.railway.app",
-  healthPath = "/healthz", -- returns 200 {status:ok} / 503 {status:degraded}
-  -- Railway deploy status (GraphQL). IDs for project "straightaway app".
-  railwayProjectId = "a0b56421-2eac-48e7-b516-50d400b26d14",
-  railwayServiceId = "69369984-5832-48c2-9393-ee838442fb8d", -- straight_away_app web
-  railwayEnvId = "387c8ca6-0c59-4121-8aa2-47ab740648c4", -- production
+  sentryProject = "straightaway-next",
+  sentryProjectId = "4512579334504448",
+  sentryQuery = "is%3Aunresolved+lastSeen%3A-24h",
+  sentryErrorCount = 10,
 }
+
+local REPO = CONFIG.repoOwner .. "/" .. CONFIG.repoName
 
 -- ----------------------------------------------------------------------------
 -- State
@@ -50,20 +44,23 @@ local menubarItem = nil
 local refreshTimer = nil
 local ctxRef = nil
 
--- state[key] = { status = "ok"|"warn"|"error"|"unknown", detail = "...", url = "..." }
+local uptimeTimer = nil
+local tasks = {} -- running hs.task objects, held so they are not collected
+
+-- state[key] = { status = "ok"|"warn"|"error"|"unknown", detail, url, checkedAt }
 local state = {}
 
 local STATUS_ICON = {
   ok = "✅",
   warn = "⚠️",
   error = "❌",
-  unknown = "⏳",
+  unknown = "⚪",
 }
 
 -- Worst-status-wins ordering for the aggregate menubar icon.
 local STATUS_RANK = { error = 3, warn = 2, unknown = 1, ok = 0 }
 
--- Dot colors for the menubar status icon. Placeholder palette -- refine later.
+-- Dot colors for the menubar status icon.
 local STATUS_COLOR = {
   ok = { red = 0.30, green = 0.78, blue = 0.35, alpha = 1 },
   warn = { red = 0.98, green = 0.74, blue = 0.18, alpha = 1 },
@@ -101,262 +98,211 @@ end
 -- Helpers
 -- ----------------------------------------------------------------------------
 
--- Read a secret from the macOS Keychain. Returns nil if not found.
-local function keychainSecret(serviceName)
-  if not serviceName then
-    return nil
-  end
-  local cmd = string.format(
-    "security find-generic-password -s %q -w 2>/dev/null",
-    serviceName
-  )
-  local out, ok = hs.execute(cmd)
-  if not ok or not out then
-    return nil
-  end
-  out = out:gsub("%s+$", "")
-  if out == "" then
-    return nil
-  end
-  return out
-end
-
 local function log(msg)
   if ctxRef and ctxRef.log then
     ctxRef.log.console.log("[Straightaway] " .. msg)
   end
 end
 
--- Async HTTP probe. On completion sets state[def.key] and refreshes the icon.
---   def = {
---     key, label, icon, dashboardUrl,
---     url(),                     -> request URL (string) or nil to skip
---     headers(),                 -> table of request headers (may read keychain)
---     method = "GET"|"POST",
---     body = "..."               -> optional request body
---     parse(httpStatus, body)    -> { status, detail }
---   }
-local function runProbe(def)
-  local url = def.url and def.url() or nil
-  if not url then
-    state[def.key] = { status = "unknown", detail = "not configured", url = def.dashboardUrl }
+local function cantCheck(reason)
+  -- Request URLs make menu rows unreadably long.
+  reason = reason:gsub(" %(https?://%S+%)", ""):gsub(" %- https?://[^%s%)]+", "")
+  return { status = "unknown", detail = "can't check: " .. reason }
+end
+
+local function firstLine(text)
+  return (text or ""):match("[^\r\n]+")
+end
+
+local function decode(body)
+  local ok, data = pcall(hs.json.decode, body)
+  if ok and type(data) == "table" then
+    return data
+  end
+  return nil
+end
+
+-- Run a command without blocking. onOutput(stdout) on success; otherwise the
+-- check is reported as "can't check" through done().
+local function run(path, args, done, onOutput)
+  local name = path:match("[^/]+$")
+  local task, timeout
+  local timedOut = false
+  task = hs.task.new(path, function(exitCode, stdOut, stdErr)
+    if timeout then
+      timeout:stop()
+    end
+    tasks[task] = nil
+    if timedOut then
+      done(cantCheck(name .. " timed out"))
+    elseif exitCode ~= 0 then
+      done(cantCheck(firstLine(stdErr) or (name .. " exited " .. exitCode)))
+    else
+      onOutput(stdOut)
+    end
+  end, args)
+  if not task or not task:start() then
+    done(cantCheck(name .. " could not start (" .. path .. ")"))
     return
   end
+  tasks[task] = true
+  timeout = hs.timer.doAfter(CONFIG.commandTimeoutSeconds, function()
+    timedOut = true
+    task:terminate()
+  end)
+end
 
-  local headers = (def.headers and def.headers()) or {}
-  local method = def.method or "GET"
-
-  local function onDone(httpStatus, body, _respHeaders)
-    local parsed
-    local ok, err = pcall(function()
-      parsed = def.parse(httpStatus, body or "")
-    end)
-    if not ok or not parsed then
-      parsed = { status = "error", detail = "parse failed: " .. tostring(err) }
-    end
-    state[def.key] = {
-      status = parsed.status or "unknown",
-      detail = parsed.detail or "",
-      url = def.dashboardUrl,
-    }
-    M.updateMenubar()
-  end
-
-  if method == "POST" then
-    hs.http.asyncPost(url, def.body or "", headers, onDone)
-  else
-    hs.http.asyncGet(url, headers, onDone)
-  end
+local function httpGet(url, headers, onResponse)
+  hs.http.doAsyncRequest(url, "GET", nil, headers, function(httpStatus, body)
+    onResponse(httpStatus, body or "")
+  end, "ignoreLocalCache")
 end
 
 -- ----------------------------------------------------------------------------
--- Service probes
+-- Checks
 -- ----------------------------------------------------------------------------
--- Each probe returns a { status, detail } from the raw HTTP response.
--- These are the seams where real endpoints/parsers plug in.
+-- check(done) calls done({ status, detail, url? }) exactly once.
+
+local function checkUptime(done)
+  httpGet(CONFIG.productionUrl .. CONFIG.healthPath, {}, function(httpStatus, body)
+    if httpStatus < 0 then
+      done(cantCheck("no response (" .. (firstLine(body) or httpStatus) .. ")"))
+      return
+    end
+    local data = decode(body)
+    if httpStatus == 200 and data and data.ok == true then
+      done({ status = "ok", detail = "up" })
+    else
+      done({ status = "error", detail = "unhealthy (HTTP " .. httpStatus .. ")" })
+    end
+  end)
+end
+
+-- Vercel records each production deploy on GitHub, so `gh` covers this on a
+-- Mac with no Vercel login.
+local function checkDeploy(done)
+  local query = string.format(
+    '{repository(owner:"%s",name:"%s"){deployments(environments:["Production"],first:1,'
+      .. "orderBy:{field:CREATED_AT,direction:DESC}){nodes{latestStatus{state logUrl}}}}}",
+    CONFIG.repoOwner,
+    CONFIG.repoName
+  )
+  run(CONFIG.gh, { "api", "graphql", "-f", "query=" .. query }, done, function(out)
+    local data = decode(out)
+    local repo = data and data.data and data.data.repository
+    local node = repo and repo.deployments.nodes[1]
+    if not node then
+      done(cantCheck("no production deploy found"))
+      return
+    end
+    local latest = node.latestStatus or { state = "PENDING" }
+    local result
+    if latest.state == "SUCCESS" then
+      result = { status = "ok", detail = "live" }
+    elseif latest.state == "FAILURE" or latest.state == "ERROR" then
+      result = { status = "error", detail = "failed" }
+    elseif latest.state == "PENDING" or latest.state == "QUEUED" or latest.state == "IN_PROGRESS" then
+      result = { status = "warn", detail = "building" }
+    else
+      result = cantCheck("unexpected deploy state " .. latest.state)
+    end
+    result.url = latest.logUrl
+    done(result)
+  end)
+end
+
+local function checkCi(done)
+  local args = {
+    "run", "list", "-R", REPO,
+    "--workflow", CONFIG.ciWorkflow,
+    "--branch", CONFIG.ciBranch,
+    "--status", "completed",
+    "--limit", "20",
+    "--json", "conclusion,url",
+  }
+  run(CONFIG.gh, args, done, function(out)
+    for _, ciRun in ipairs(decode(out) or {}) do
+      local conclusion = ciRun.conclusion
+      -- cancelled means a newer push superseded the run.
+      if conclusion ~= "skipped" and conclusion ~= "cancelled" then
+        local result
+        if conclusion == "success" then
+          result = { status = "ok", detail = "passing" }
+        else
+          result = { status = "error", detail = "failing (" .. conclusion .. ")" }
+        end
+        result.url = ciRun.url
+        done(result)
+        return
+      end
+    end
+    done(cantCheck("no finished run on " .. CONFIG.ciBranch))
+  end)
+end
+
+local function checkSentry(done)
+  run(CONFIG.keyfor, { CONFIG.sentryKeyName }, done, function(out)
+    local url = string.format(
+      "https://sentry.io/api/0/projects/%s/%s/issues/?query=%s&environment=production",
+      CONFIG.sentryOrg,
+      CONFIG.sentryProject,
+      CONFIG.sentryQuery
+    )
+    local headers = { Authorization = "Bearer " .. out:gsub("%s+$", "") }
+    httpGet(url, headers, function(httpStatus, body)
+      local issues = httpStatus == 200 and decode(body)
+      if not issues then
+        done(cantCheck("Sentry answered HTTP " .. httpStatus))
+        return
+      end
+      local count = #issues
+      local status = "ok"
+      if count >= CONFIG.sentryErrorCount then
+        status = "error"
+      elseif count > 0 then
+        status = "warn"
+      end
+      local detail = count == 0 and "none in the last 24 hours" or (count .. " seen in the last 24 hours")
+      done({ status = status, detail = detail })
+    end)
+  end)
+end
 
 local SERVICES = {
-  -- CI: GitHub Actions latest run status for the default branch.
-  {
-    key = "ci",
-    label = "CI",
-    icon = "🔧",
-    dashboardUrl = "https://github.com/" .. TARGETS.githubRepo .. "/actions",
-    url = function()
-      -- Private repo: an unauthenticated call 404s, so require the token.
-      if not keychainSecret(KEYCHAIN.github) then
-        return nil
-      end
-      return string.format(
-        "https://api.github.com/repos/%s/actions/runs?branch=main&per_page=1",
-        TARGETS.githubRepo
-      )
-    end,
-    headers = function()
-      local token = keychainSecret(KEYCHAIN.github)
-      local h = { ["Accept"] = "application/vnd.github+json" }
-      if token then
-        h["Authorization"] = "Bearer " .. token
-      end
-      return h
-    end,
-    parse = function(httpStatus, body)
-      if httpStatus ~= 200 then
-        return { status = "error", detail = "HTTP " .. tostring(httpStatus) }
-      end
-      local data = hs.json.decode(body)
-      local run = data and data.workflow_runs and data.workflow_runs[1]
-      if not run then
-        return { status = "unknown", detail = "no runs" }
-      end
-      -- conclusion: success|failure|cancelled|nil(in progress)
-      local concl = run.conclusion
-      local st = "warn"
-      if concl == "success" then
-        st = "ok"
-      elseif concl == "failure" or concl == "cancelled" or concl == "timed_out" then
-        st = "error"
-      elseif concl == nil then
-        st = "warn" -- running
-      end
-      return { status = st, detail = (concl or run.status or "?") .. " · " .. (run.head_branch or "") }
-    end,
-  },
-
-  -- Sentry: count of unresolved issues for the project.
-  {
-    key = "sentry",
-    label = "Sentry",
-    icon = "🐞",
-    dashboardUrl = string.format(
-      "https://%s.sentry.io/projects/%s/",
-      TARGETS.sentryOrg,
-      TARGETS.sentryProject
-    ),
-    url = function()
-      if TARGETS.sentryOrg == "ORG" or not keychainSecret(KEYCHAIN.sentry) then
-        return nil
-      end
-      return string.format(
-        "https://sentry.io/api/0/projects/%s/%s/issues/?query=is:unresolved&statsPeriod=24h",
-        TARGETS.sentryOrg,
-        TARGETS.sentryProject
-      )
-    end,
-    headers = function()
-      local token = keychainSecret(KEYCHAIN.sentry)
-      local h = {}
-      if token then
-        h["Authorization"] = "Bearer " .. token
-      end
-      return h
-    end,
-    parse = function(httpStatus, body)
-      if httpStatus ~= 200 then
-        return { status = "error", detail = "HTTP " .. tostring(httpStatus) }
-      end
-      local data = hs.json.decode(body)
-      local count = (type(data) == "table") and #data or 0
-      local st = "ok"
-      if count > 0 then
-        st = "warn"
-      end
-      if count >= 10 then
-        st = "error"
-      end
-      return { status = st, detail = count .. " unresolved (24h)" }
-    end,
-  },
-
-  -- Deploys: latest Railway deployment state via GraphQL (no REST API).
+  { key = "uptime", label = "Website", url = CONFIG.productionUrl, check = checkUptime },
   {
     key = "deploy",
-    label = "Deploys",
-    icon = "🚀",
-    method = "POST",
-    dashboardUrl = string.format(
-      "https://railway.com/project/%s/service/%s?environmentId=%s",
-      TARGETS.railwayProjectId,
-      TARGETS.railwayServiceId,
-      TARGETS.railwayEnvId
-    ),
-    url = function()
-      local token = keychainSecret(KEYCHAIN.deploy)
-      if not token then
-        return nil -- no token yet
-      end
-      return "https://backboard.railway.com/graphql/v2"
-    end,
-    headers = function()
-      local token = keychainSecret(KEYCHAIN.deploy)
-      local h = { ["Content-Type"] = "application/json" }
-      if token then
-        h["Authorization"] = "Bearer " .. token
-      end
-      return h
-    end,
-    -- Body is static JSON; set once at definition time below via def.body.
-    body = hs.json.encode({
-      query = "query($input: DeploymentListInput!) { deployments(first: 1, input: $input) { edges { node { status createdAt } } } }",
-      variables = {
-        input = {
-          projectId = TARGETS.railwayProjectId,
-          serviceId = TARGETS.railwayServiceId,
-          environmentId = TARGETS.railwayEnvId,
-        },
-      },
-    }),
-    parse = function(httpStatus, body)
-      if httpStatus ~= 200 then
-        return { status = "error", detail = "HTTP " .. tostring(httpStatus) }
-      end
-      local data = hs.json.decode(body)
-      local edges = data and data.data and data.data.deployments and data.data.deployments.edges
-      local node = edges and edges[1] and edges[1].node
-      if not node then
-        return { status = "unknown", detail = "no deploys" }
-      end
-      -- status: SUCCESS|FAILED|BUILDING|DEPLOYING|CRASHED|REMOVED|...
-      local rs = node.status or "?"
-      local st = "warn"
-      if rs == "SUCCESS" then
-        st = "ok"
-      elseif rs == "FAILED" or rs == "CRASHED" then
-        st = "error"
-      elseif rs == "BUILDING" or rs == "DEPLOYING" or rs == "INITIALIZING" or rs == "QUEUED" then
-        st = "warn"
-      end
-      return { status = st, detail = rs }
-    end,
+    label = "Last release",
+    url = "https://vercel.com/straightaway/" .. CONFIG.repoName .. "/deployments",
+    check = checkDeploy,
   },
-
-  -- Uptime: hit the production health endpoint; 2xx = up.
   {
-    key = "uptime",
-    label = "Uptime",
-    icon = "📡",
-    dashboardUrl = TARGETS.productionUrl,
-    url = function()
-      if TARGETS.productionUrl == "https://example.com" then
-        return nil
-      end
-      return TARGETS.productionUrl .. TARGETS.healthPath
-    end,
-    headers = function()
-      return {}
-    end,
-    parse = function(httpStatus, body)
-      if httpStatus >= 200 and httpStatus < 300 then
-        return { status = "ok", detail = "up (HTTP " .. httpStatus .. ")" }
-      end
-      return { status = "error", detail = "down (HTTP " .. tostring(httpStatus) .. ")" }
-    end,
+    key = "ci",
+    label = "Tests on " .. CONFIG.ciBranch,
+    url = "https://github.com/" .. REPO .. "/actions/workflows/" .. CONFIG.ciWorkflow,
+    check = checkCi,
+  },
+  {
+    key = "sentry",
+    label = "Errors",
+    url = string.format(
+      "https://%s.sentry.io/issues/?project=%s&environment=production&query=%s",
+      CONFIG.sentryOrg,
+      CONFIG.sentryProjectId,
+      CONFIG.sentryQuery
+    ),
+    check = checkSentry,
   },
 }
 
-local SERVICE_BY_KEY = {}
-for _, def in ipairs(SERVICES) do
-  SERVICE_BY_KEY[def.key] = def
+local function runCheck(def)
+  state[def.key] = state[def.key] or { status = "unknown", detail = "checking…" }
+  def.check(function(result)
+    result.url = result.url or def.url
+    result.checkedAt = (os.date("%I:%M %p"):gsub("^0", ""))
+    state[def.key] = result
+    M.updateMenubar()
+  end)
 end
 
 -- ----------------------------------------------------------------------------
@@ -364,15 +310,19 @@ end
 -- ----------------------------------------------------------------------------
 
 function M.refreshAll()
-  log("refreshing all probes")
+  log("refreshing all checks")
   for _, def in ipairs(SERVICES) do
-    -- mark in-flight only if we have nothing yet
-    if not state[def.key] then
-      state[def.key] = { status = "unknown", detail = "loading…", url = def.dashboardUrl }
-    end
-    runProbe(def)
+    runCheck(def)
   end
   M.updateMenubar()
+end
+
+local function refreshFrequent()
+  for _, def in ipairs(SERVICES) do
+    if def.key ~= "uptime" then
+      runCheck(def)
+    end
+  end
 end
 
 -- Compute the aggregate (worst) status across all services.
@@ -409,22 +359,22 @@ local function buildMenu()
 
   local agg = aggregateStatus()
   table.insert(menu, {
-    title = (STATUS_ICON[agg] or "⏳") .. "  Straightaway Status",
+    title = STATUS_ICON[agg] .. "  Straightaway Status",
     disabled = true,
   })
   table.insert(menu, { title = "-" })
 
   for _, def in ipairs(SERVICES) do
-    local s = state[def.key] or { status = "unknown", detail = "loading…" }
-    local icon = STATUS_ICON[s.status] or "⏳"
-    local title = string.format("%s  %s %s — %s", icon, def.icon, def.label, s.detail or "")
-    local url = s.url or def.dashboardUrl
+    local s = state[def.key] or { status = "unknown", detail = "checking…" }
+    local title = string.format("%s  %s: %s", STATUS_ICON[s.status], def.label, s.detail)
+    if s.checkedAt then
+      title = title .. "  ·  checked " .. s.checkedAt
+    end
+    local url = s.url or def.url
     table.insert(menu, {
       title = title,
       fn = function()
-        if url then
-          hs.urlevent.openURL(url)
-        end
+        hs.urlevent.openURL(url)
       end,
     })
   end
@@ -460,16 +410,20 @@ function M.init(ctx)
   menubarItem:setMenu(buildMenu)
   M.updateMenubar()
 
-  -- Initial fetch shortly after load, then poll on an interval.
-  hs.timer.doAfter(2, function()
-    M.refreshAll()
-  end)
-  refreshTimer = hs.timer.doEvery(REFRESH_SECONDS, function()
-    M.refreshAll()
+  -- Checks are async, so the first round can start now. (An unheld
+  -- hs.timer.doAfter here can be collected before it fires.)
+  M.refreshAll()
+  refreshTimer = hs.timer.doEvery(CONFIG.refreshSeconds, refreshFrequent)
+  uptimeTimer = hs.timer.doEvery(CONFIG.uptimeSeconds, function()
+    runCheck(SERVICES[1])
   end)
 
   ctx.log.console.success("Straightaway Dashboard feature initialized")
   return result.ok()
 end
+
+-- For reading and poking the live light from `hs -c`.
+M.config = CONFIG
+M.state = state
 
 return M
